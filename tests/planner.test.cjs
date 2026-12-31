@@ -5,7 +5,8 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
-const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const script = html.match(/<script>([\s\S]*?)<\/script>/)[1]
+  .replace(/const CLOUD_CONFIG\s*=\s*\{[\s\S]*?\};/, 'const CLOUD_CONFIG = { url: "", key: "" };');
 const context = vm.createContext({ URL, atob });
 vm.runInContext(script.slice(0, script.indexOf("    let state = defaultState();")), context);
 const run = expression => JSON.parse(JSON.stringify(vm.runInContext(expression, context)));
@@ -77,6 +78,7 @@ function app(initial = backup({}), today = "2027-03-10T12:00:00Z") {
     constructor(tag = "div") {
       this.tagName = tag; this.children = []; this.attributes = {}; this.listeners = {};
       this.dataset = {}; this.style = {}; this.className = ""; this.disabled = false; this._text = "";
+      this.value = ""; this.defaultValue = "";
       this.classList = { toggle: (name, enabled) => {
         const names = new Set(this.className.split(" ").filter(Boolean));
         if (enabled) names.add(name); else names.delete(name);
@@ -484,9 +486,58 @@ test("automatic refresh loads new revisions, but not over an unfinished input", 
   planner.get("new-task").value = "Not submitted";
   await planner.value("pollCloud()");
   assert.equal(planner.value("sync.revision"), 1);
+  planner.get("new-task").value = "";
   planner.runtime.document.activeElement = planner.runtime.document.body;
   await planner.value("pollCloud()");
   assert.equal(planner.state().days["2027-01-02"].gymGroup, "Back");
+});
+
+test("automatic refresh continues with the empty to-do field focused after submitting", async () => {
+  const planner = cloudApp();
+  await planner.value("startCloud()");
+  planner.get("new-task").value = "First device task";
+  planner.get("task-form").fire("submit");
+  await planner.value("flushCloud()");
+  assert.equal(planner.get("new-task").value, "");
+  const remote = JSON.parse(JSON.stringify(planner.getRow()));
+  remote.revision++;
+  remote.payload.days["2027-01-01"].tasks.push({
+    id: "remote", originId: "remote", text: "Other device task", done: false, carriedFrom: null
+  });
+  planner.setRow(remote);
+  await planner.value("pollCloud()");
+  assert.equal(planner.state().days["2027-01-01"].tasks.length, 2);
+  assert.equal(planner.value("sync.revision"), remote.revision);
+});
+
+test("focused unchanged notes allow automatic refresh, but edited text waits", async () => {
+  const planner = cloudApp();
+  await planner.value("startCloud()");
+  const remote = JSON.parse(JSON.stringify(planner.getRow()));
+  remote.revision++;
+  remote.payload.days["2027-01-01"] = { ...day(), gymGroup: "Chest", notes: "Remote note" };
+  planner.setRow(remote);
+  planner.runtime.document.activeElement = planner.get("notes");
+  await planner.value("pollCloud()");
+  assert.equal(planner.get("notes").value, "Remote note");
+  planner.get("notes").value = "Editing now";
+  planner.setRow({ ...remote, revision: remote.revision + 1 });
+  await planner.value("pollCloud()");
+  assert.equal(planner.get("notes").value, "Editing now");
+  assert.equal(planner.value("sync.revision"), remote.revision);
+});
+
+test("unsubmitted task and habit names survive polling even after leaving their fields", async () => {
+  for (const id of ["new-task", "new-habit"]) {
+    const planner = cloudApp();
+    await planner.value("startCloud()");
+    planner.get(id).value = "Unsubmitted draft";
+    planner.runtime.document.activeElement = planner.runtime.document.body;
+    planner.setRow({ ...planner.getRow(), revision: 2 });
+    await planner.value("pollCloud()");
+    assert.equal(planner.value("sync.revision"), 1);
+    assert.equal(planner.get(id).value, "Unsubmitted draft");
+  }
 });
 
 test("network failure disables editing, preserves the draft, and retry uses its original revision", async () => {

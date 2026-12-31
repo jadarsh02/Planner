@@ -937,9 +937,11 @@
     }
 
     function unfinishedInput() {
+      if ($("new-task").value.trim() || $("new-habit").value.trim()) return true;
       const active = document.activeElement;
       const tag = active?.tagName?.toUpperCase();
-      return tag === "TEXTAREA" || (tag === "INPUT" && !["checkbox", "file"].includes(active.type));
+      const textField = tag === "TEXTAREA" || (tag === "INPUT" && !["checkbox", "file"].includes(active.type));
+      return textField && active.value !== active.defaultValue;
     }
 
     async function pollCloud() {
@@ -954,7 +956,7 @@
           return;
         }
         if (unfinishedInput()) {
-          if (row.revision !== sync.revision) cloudStatus("Shared updates are waiting. Leave the text field to load them safely.");
+          if (row.revision !== sync.revision) cloudStatus("Shared updates are waiting. Submit or clear new items, and finish editing text to load them safely.");
           return;
         }
         if (row.payload !== null && (row.revision !== sync.revision || sync.phase === "offline")) applyShared(row);
@@ -1218,6 +1220,7 @@
         name.type = "text";
         name.id = `habit-name-${habit.id}`;
         name.value = habit.name;
+        name.defaultValue = habit.name;
         name.maxLength = 80;
         name.setAttribute("aria-label", `Rename habit: ${habit.name}`);
         name.addEventListener("change", () => renameHabit(habit.id, name.value));
@@ -1382,6 +1385,7 @@
       input.setAttribute("aria-label", label);
       input.maxLength = max;
       input.value = value;
+      input.defaultValue = value;
       input.placeholder = placeholder;
       const printed = document.createElement("div");
       printed.className = "print-value";
@@ -1554,6 +1558,7 @@
       renderGym(day);
       renderHabits();
       $("notes").value = day.notes;
+      $("notes").defaultValue = day.notes;
       $("notes-print").textContent = day.notes;
       $("new-task").value = "";
       renderTheme();

@@ -46,7 +46,8 @@ by authorized anonymous visitors.** Monitor project usage and quotas.
 7. Open the same GitHub Pages URL on a second device. Add a to-do on the first
    device, wait for **Shared save complete**, then verify it appears on the
    second. Background reads run every five seconds while the page is visible;
-   updates pause while a text field is focused to avoid interrupting typing.
+   updates pause for edited focused text and unsubmitted task/habit names,
+   not simply because an empty or unchanged field has focus.
 
 The page reports **Local mode** until both configuration values are set.
 The database setup and live two-device check must be completed by the owner;
@@ -80,6 +81,19 @@ the repository alone cannot create a Supabase account or project.
 - Keep regular JSON backups. A malicious visitor can deliberately replace
   valid content or consume project resources. Use authentication instead if
   you later require trustworthy editors, per-person ownership, or privacy.
+
+### If edits appear only after “Load latest”
+
+That means the shared database is reachable, but automatic updates may be
+waiting to protect unfinished text. Submit or clear any new to-do/habit name
+and leave edited text fields, then allow five seconds for the next read.
+Empty to-do fields and unchanged text fields do not block automatic updates.
+Select the same planner date on both devices; selected dates are device-local.
+
+After publishing app changes, refresh both devices so they run the same
+version. If the top banner says **Local mode**, verify the deployed
+`CLOUD_CONFIG` values. If it says **Save conflict** or **Offline/read-only**,
+export the draft first and follow the banner's recovery actions.
 
 ## Your daily page
 
@@ -231,6 +245,9 @@ $env:ELECTRON_RUN_AS_NODE = '1'
 ```
 
 ## Release notes
+
+- Fixed automatic cross-device updates being blocked by empty or unchanged
+  focused fields, while preserving unsubmitted task and habit names.
 
 - Added opt-in public shared editing on GitHub Pages with Supabase RPCs,
   automatic updates, offline read-only caching, revision conflicts, protected
