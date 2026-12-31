@@ -4,9 +4,9 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const html = fs.readFileSync(path.join(__dirname, "..", "planner.html"), "utf8");
+const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-const context = vm.createContext({});
+const context = vm.createContext({ URL, atob });
 vm.runInContext(script.slice(0, script.indexOf("    let state = defaultState();")), context);
 const run = expression => JSON.parse(JSON.stringify(vm.runInContext(expression, context)));
 const backup = days => ({ version: 1, selectedDate: "2027-01-01", theme: "light", days });
@@ -111,9 +111,9 @@ function app(initial = backup({}), today = "2027-03-10T12:00:00Z") {
     click() { return this.fire("click"); }
     remove() {}
   }
-  for (const match of html.matchAll(/\bid="([^"]+)"/g)) {
-    const element = new Element();
-    element.id = match[1];
+  for (const match of html.matchAll(/<([a-zA-Z][\w-]*)\b[^>]*\bid="([^"]+)"/g)) {
+    const element = new Element(match[1]);
+    element.id = match[2];
   }
   document.getElementById = id => elements.get(id);
   document.createElement = tag => new Element(tag);
@@ -131,15 +131,22 @@ function app(initial = backup({}), today = "2027-03-10T12:00:00Z") {
   const sandbox = {
     document, Date: FixedDate, Intl, matchMedia: () => ({ matches: false }),
     crypto: { randomUUID: () => `task-${++id}` },
-    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    localStorage: {
+      getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key)
+    },
     window: { addEventListener: (name, listener) => windowEvents.set(name, listener), confirm: () => true },
     setTimeout: (callback, delay) => timers.push({ callback, delay }),
-    Blob, URL: { createObjectURL: blob => { blobs.push(blob); return "blob:fake"; }, revokeObjectURL() {} },
+    Blob, AbortController, atob, clearTimeout() {},
+    URL: class extends URL {
+      static createObjectURL(blob) { blobs.push(blob); return "blob:fake"; }
+      static revokeObjectURL() {}
+    },
     console: { error: (...args) => errors.push(args) }
   };
   const runtime = vm.createContext(sandbox);
   document.addEventListener = () => {};
-  vm.runInContext(script, runtime, { filename: path.join(__dirname, "..", "planner.html") });
+  vm.runInContext(script, runtime, { filename: path.join(__dirname, "..", "index.html") });
   return {
     get: id => elements.get(id), runtime, storage, errors, windowEvents, timers, blobs,
     advanceTo: date => { today = date; },
@@ -398,4 +405,187 @@ test("tracker backup buttons export all data and import a validated complete pla
   await planner.get("import-file").fire("change", { target: { value: "invalid.json", files: [{ text: async () => '{"habits":[]}' }] } });
   assert.deepEqual(planner.state(), before);
   assert.match(planner.get("status").textContent, /Import rejected/);
+});
+
+function cloudApp() {
+  const planner = app();
+  const content = planner.value("sharedContent(state)");
+  let row = { revision: 1, payload: JSON.parse(JSON.stringify(content)) };
+  const calls = [];
+  planner.runtime.fetch = async (url, options) => {
+    calls.push({ url, options });
+    if (url.endsWith("planner_read")) return { ok: true, json: async () => row };
+    const request = JSON.parse(options.body);
+    if (request.expected_revision !== row.revision) return { ok: true, json: async () => ({ ok: false, revision: row.revision }) };
+    row = { revision: row.revision + 1, payload: request.new_payload };
+    return { ok: true, json: async () => ({ ok: true, revision: row.revision }) };
+  };
+  planner.value('CLOUD_CONFIG.url = "https://example.supabase.co"; CLOUD_CONFIG.key = "sb_publishable_example"');
+  return { ...planner, calls, getRow: () => row, setRow: value => { row = value; } };
+}
+
+test("shared content excludes device preferences and unused blank daily pages", () => {
+  const planner = app();
+  const before = planner.value("JSON.stringify(sharedContent(state))");
+  planner.value('state.theme = "dark"; state.habitView = "month"; moveTo("2027-03-10")');
+  assert.equal(planner.value("JSON.stringify(sharedContent(state))"), before);
+});
+
+test("cloud configuration rejects secret keys and non-Supabase destinations", () => {
+  context.config = { url: "https://example.supabase.co", key: "sb_publishable_example" };
+  assert.equal(run("validateCloudConfig(config).url"), context.config.url);
+  for (const config of [
+    { url: "https://evil.example", key: "sb_publishable_example" },
+    { url: "http://example.supabase.co", key: "sb_publishable_example" },
+    { url: "https://example.supabase.co", key: "sb_secret_example" }
+  ]) {
+    context.config = config;
+    assert.throws(() => run("validateCloudConfig(config)"));
+  }
+});
+
+test("a successful shared save reaches another device while its preferences stay local", async () => {
+  const first = cloudApp();
+  await first.value("startCloud()");
+  first.get("notes").value = "Shared note";
+  first.get("notes").fire("input");
+  await first.value("flushCloud()");
+  assert.equal(first.getRow().payload.days["2027-01-01"].notes, "Shared note");
+  const second = cloudApp();
+  second.setRow(first.getRow());
+  second.value('state.theme = "dark"; state.selectedDate = "2027-04-02"');
+  await second.value("startCloud()");
+  assert.equal(second.state().days["2027-01-01"].notes, "Shared note");
+  assert.equal(second.state().selectedDate, "2027-04-02");
+  assert.equal(second.state().theme, "dark");
+  assert.match(first.get("cloud-status").textContent, /Shared/);
+});
+
+test("a stale save keeps the draft and never overwrites another visitor", async () => {
+  const planner = cloudApp();
+  await planner.value("startCloud()");
+  planner.get("notes").value = "My draft";
+  planner.get("notes").fire("input");
+  planner.setRow({ revision: 2, payload: { ...planner.getRow().payload, days: {} } });
+  await planner.value("flushCloud()");
+  assert.equal(planner.getRow().revision, 2);
+  assert.equal(planner.state().days["2027-01-01"].notes, "My draft");
+  assert.equal(planner.get("shared-fields").disabled, true);
+  assert.match(planner.get("cloud-status").textContent, /conflict/i);
+  assert.ok(planner.storage.get("a-little-room-2027-cloud-draft"));
+});
+
+test("automatic refresh loads new revisions, but not over an unfinished input", async () => {
+  const planner = cloudApp();
+  await planner.value("startCloud()");
+  const changed = { ...planner.getRow().payload, days: { "2027-01-02": { ...day(), gymGroup: "Back" } } };
+  planner.setRow({ revision: 2, payload: changed });
+  planner.runtime.document.activeElement = planner.get("new-task");
+  planner.get("new-task").value = "Not submitted";
+  await planner.value("pollCloud()");
+  assert.equal(planner.value("sync.revision"), 1);
+  planner.runtime.document.activeElement = planner.runtime.document.body;
+  await planner.value("pollCloud()");
+  assert.equal(planner.state().days["2027-01-02"].gymGroup, "Back");
+});
+
+test("network failure disables editing, preserves the draft, and retry uses its original revision", async () => {
+  const planner = cloudApp();
+  await planner.value("startCloud()");
+  const request = planner.runtime.fetch;
+  planner.runtime.fetch = async () => { throw new Error("Network unavailable"); };
+  planner.get("notes").value = "Keep this";
+  planner.get("notes").fire("input");
+  await planner.value("flushCloud()");
+  assert.equal(planner.get("shared-fields").disabled, true);
+  assert.match(planner.get("cloud-status").textContent, /not shared/i);
+  planner.runtime.fetch = request;
+  await planner.value("flushCloud()");
+  assert.equal(planner.getRow().payload.days["2027-01-01"].notes, "Keep this");
+});
+
+test("empty databases require explicit publication and race-safe initialization", async () => {
+  const planner = cloudApp();
+  planner.setRow({ revision: 0, payload: null });
+  await planner.value("startCloud()");
+  assert.equal(planner.calls.length, 1);
+  assert.equal(planner.get("cloud-publish").hidden, false);
+  planner.runtime.window.confirm = () => false;
+  await planner.value("publishLocal()");
+  assert.equal(planner.getRow().revision, 0);
+  planner.runtime.window.confirm = () => true;
+  await planner.value("publishLocal()");
+  assert.equal(planner.getRow().revision, 1);
+});
+
+test("a reload recovers unsaved drafts without silently replacing shared data", async () => {
+  for (const currentRevision of [1, 2]) {
+    const planner = cloudApp();
+    const draft = planner.state();
+    draft.days["2027-01-01"].notes = "Recovered draft";
+    planner.storage.set("a-little-room-2027-cloud-draft", JSON.stringify({
+      url: "https://example.supabase.co", revision: 1, state: draft
+    }));
+    planner.setRow({ ...planner.getRow(), revision: currentRevision });
+    await planner.value("startCloud()");
+    assert.equal(planner.state().days["2027-01-01"].notes, "Recovered draft");
+    assert.equal(planner.value("sync.revision"), 1);
+    assert.equal(planner.value("sync.phase"), currentRevision === 1 ? "offline" : "conflict");
+    planner.runtime.window.confirm = () => false;
+    await planner.value("loadLatest()");
+    assert.ok(planner.storage.get("a-little-room-2027-cloud-draft"));
+    planner.runtime.window.confirm = () => true;
+    await planner.value("loadLatest()");
+    assert.equal(planner.state().days["2027-01-01"].notes, "");
+    assert.equal(planner.storage.get("a-little-room-2027-cloud-draft"), undefined);
+  }
+});
+
+test("invalid recovery records are kept until the visitor explicitly loads shared content", async () => {
+  const planner = cloudApp();
+  planner.storage.set("a-little-room-2027-cloud-draft", "not JSON");
+  await planner.value("startCloud()");
+  assert.equal(planner.value("sync.phase"), "conflict");
+  assert.equal(planner.storage.get("a-little-room-2027-cloud-draft"), "not JSON");
+  assert.match(planner.get("cloud-status").textContent, /not overwritten/);
+});
+
+test("initial network failures are retried by automatic reads", async () => {
+  const planner = cloudApp();
+  const fetch = planner.runtime.fetch;
+  planner.runtime.fetch = async () => { throw new Error("Offline"); };
+  await planner.value("startCloud()");
+  assert.equal(planner.get("shared-fields").disabled, true);
+  assert.ok(planner.timers.some(timer => timer.delay === 5000));
+  planner.runtime.fetch = fetch;
+  await planner.value("pollCloud()");
+  assert.equal(planner.get("shared-fields").disabled, false);
+});
+
+test("first publication cannot replace data published by a competing device", async () => {
+  const planner = cloudApp();
+  planner.setRow({ revision: 0, payload: null });
+  await planner.value("startCloud()");
+  const content = planner.value("sharedContent(state)");
+  planner.setRow({ revision: 1, payload: content });
+  await planner.value("publishLocal()");
+  assert.equal(planner.getRow().revision, 1);
+  assert.equal(planner.value("sync.phase"), "conflict");
+});
+
+test("HTTP and invalid-acknowledgement failures never claim a shared save", async () => {
+  for (const response of [
+    { ok: false, status: 401 },
+    { ok: true, json: async () => ({ ok: true, revision: 100 }) }
+  ]) {
+    const planner = cloudApp();
+    await planner.value("startCloud()");
+    planner.get("notes").value = "Retain on error";
+    planner.get("notes").fire("input");
+    planner.runtime.fetch = async () => response;
+    await planner.value("flushCloud()");
+    assert.equal(planner.value("sync.phase"), "offline");
+    assert.equal(planner.state().days["2027-01-01"].notes, "Retain on error");
+    assert.match(planner.get("cloud-status").textContent, /not shared/i);
+  }
 });

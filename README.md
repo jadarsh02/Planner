@@ -1,7 +1,85 @@
 # A little room — 2027 daily planner
 
-Open **planner.html** directly in a modern browser. The entire app is one file:
-no install, build, account, network requests, or external dependencies.
+Open **index.html** in a modern browser or publish it with GitHub Pages.
+The app is one HTML file with no build step or JavaScript packages.
+Without cloud configuration it remains a local-only planner.
+With Supabase configured, everyone opening the deployed page shares the
+same public planner with no sign-in.
+
+## Enable shared editing on GitHub Pages
+
+**This is intentionally a public, anonymously editable planner. Anyone can
+read, change, or erase its content, including through the API. Do not put
+personal, confidential, or sensitive information in it. A publishable key is
+not a password. Backups and database access rules do not prevent vandalism
+by authorized anonymous visitors.** Monitor project usage and quotas.
+
+1. Create a dedicated project at https://supabase.com/dashboard. You need an
+   owner account for setup; planner visitors will not need accounts. Check
+   the service's current pricing, quotas, and inactive-project behavior.
+2. Open the project's **SQL Editor**, paste the complete contents of
+   [supabase-setup.sql](./supabase-setup.sql), and run it. The script creates
+   an initially empty shared planner and two narrowly scoped public RPCs.
+   Re-running it preserves existing content.
+3. Find the project's HTTPS URL and **publishable API key** in its connection/
+   API settings. A legacy **anon** key is also supported. Never use a secret,
+   `service_role`, database password, or administrative key.
+4. In **index.html**, set the two public configuration values:
+
+   ```js
+   const CLOUD_CONFIG = {
+     url: "https://YOUR_PROJECT_REF.supabase.co",
+     key: "YOUR_PUBLISHABLE_KEY"
+   };
+   ```
+
+   Both values are visible to visitors by design. The app rejects secret keys
+   and non-Supabase destinations. No authentication or Realtime configuration
+   is required; updates use automatic HTTP polling.
+5. Publish the changed **index.html** to the branch/folder used by GitHub
+   Pages. Wait for its deployment and refresh the live page. Do not upload
+   JSON backups to your public repository.
+6. On the first device, export any private/local data first. When the database
+   is empty, click **Publish this browser's planner** and confirm its contents
+   can be public. Nothing is published automatically. If data already exists,
+   the app loads it without replacing the shared version.
+7. Open the same GitHub Pages URL on a second device. Add a to-do on the first
+   device, wait for **Shared save complete**, then verify it appears on the
+   second. Background reads run every five seconds while the page is visible;
+   updates pause while a text field is focused to avoid interrupting typing.
+
+The page reports **Local mode** until both configuration values are set.
+The database setup and live two-device check must be completed by the owner;
+the repository alone cannot create a Supabase account or project.
+
+### Shared mode behavior
+
+- To-dos, priorities, schedules, notes, muscle-group choices, habit definitions,
+  and habit completions are shared. Selected dates, theme, and tracker view
+  preferences stay device-local. Empty daily pages are not uploaded just
+  because someone navigates to them.
+- Changes debounce for 350 ms and save through an atomic revision check.
+  Two overlapping saves cannot silently replace each other. Conflicts keep
+  the unsaved draft, lock editing, and offer **Load latest shared planner**.
+  Export JSON before discarding a draft, then reapply the desired change.
+- Different-item edits also conflict if based on the same old revision:
+  this implementation protects whole-planner snapshots rather than silently
+  merging. Imports replace shared content only after a public-data warning
+  and use the same revision checks.
+- Shared editing is online-only. Network errors show read-only/offline state;
+  cached pages remain readable. Unsaved drafts are preserved locally when
+  storage is available. **Retry unsaved changes** uses the original revision,
+  never a blind overwrite. Loading/reloading also detects recoverable drafts.
+- The previous local planner is kept separately and can be downloaded with
+  **Export previous local planner**. It is not automatically published.
+  Clearing browser storage can erase this copy, cache, and drafts.
+- The private database table cannot be edited directly by anonymous users.
+  The public read/write functions expose only one planner, validate its
+  structure and limits, and enforce revision checks. The maximum shared
+  snapshot is 5 MB. This is consistency protection, **not private access**.
+- Keep regular JSON backups. A malicious visitor can deliberately replace
+  valid content or consume project resources. Use authentication instead if
+  you later require trustworthy editors, per-person ownership, or privacy.
 
 ## Your daily page
 
@@ -99,11 +177,14 @@ stored but is hidden from completion controls and statistics until eligible.
 
 ## Saving and backups
 
-Edits save immediately in this browser's `localStorage`, under
+In local mode, edits save immediately in this browser's `localStorage`, under
 `a-little-room-2027-v1`. Keep using the same browser and file location:
 storage for local files varies by browser. Private browsing, clearing site
 data, moving the file, or switching browsers may lose or isolate stored data.
 The app reports storage failures rather than claiming edits were saved.
+In shared mode this record is a device cache, not the shared source of truth.
+Drafts use `a-little-room-2027-cloud-draft`; the pre-sync local copy uses
+`a-little-room-2027-before-cloud`. Export backups before clearing either.
 
 Export JSON downloads all days and settings, not just the displayed day.
 Import JSON validates a version-1 backup before asking to replace **all**
@@ -114,7 +195,8 @@ Unreadable stored data is protected from overwriting; Export JSON downloads
 its raw recovery copy until you import a valid backup. An import that cannot
 be saved stays in memory with an explicit warning; export before closing.
 
-There are no environment variables, server, or deployment requirements.
+There are no build-time environment variables or application server.
+Local mode can run offline; shared mode needs the Supabase setup above.
 To publish, serve the same HTML file on any static host. Backups contain
 your planner text, so store and share them carefully.
 
@@ -129,6 +211,10 @@ per-day gym selection after reloading, and importing older backups.
 Also check alternating A/B weeks, habit CRUD and archive/restore history,
 daily/week/month views, future locks, midnight refresh, statistics, and
 whole-planner backups from both sets of buttons.
+Shared-mode tests use an isolated fake database for public configuration,
+cross-device content, automatic refresh, concurrent saves, offline recovery,
+and explicit first publication. After deployment, perform the real two-device
+test described above; the fake does not validate a live Supabase deployment.
 
 Focused tests use Node's built-in test runner with no packages:
 
@@ -145,6 +231,10 @@ $env:ELECTRON_RUN_AS_NODE = '1'
 ```
 
 ## Release notes
+
+- Added opt-in public shared editing on GitHub Pages with Supabase RPCs,
+  automatic updates, offline read-only caching, revision conflicts, protected
+  drafts, explicit first publication, and database setup instructions.
 
 - Added alternating weekly workout plans and a daily/week/month habit tracker
   with editable definitions, archive/restore history, date locking, streaks,

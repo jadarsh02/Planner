@@ -155,6 +155,14 @@
     .form-cue { font-size: .82rem; margin: 12px 0 0; }
     .gym-safety { color: var(--muted); font-size: .8rem; margin: 18px 0 0; max-width: 900px; }
     .footer { margin-top: 28px; text-align: center; }
+    .sync-panel { margin-top: 24px; padding: 18px 22px; border: 1px solid var(--line); border-radius: 12px; background: var(--soft); }
+    .sync-panel p { font-size: .84rem; margin: 6px 0; }
+    .sync-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .sync-actions button { font-size: .8rem; }
+    #cloud-status { font-weight: 600; }
+    #cloud-status.error { color: var(--danger); }
+    #shared-fields { margin: 0; padding: 0; border: 0; min-width: 0; }
+    #shared-fields:disabled { opacity: .8; }
     .print-value { display: none; white-space: pre-wrap; overflow-wrap: anywhere; }
     .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
     @media (max-width: 800px) {
@@ -183,6 +191,8 @@
       body { font-size: 10pt; }
       .shell { max-width: none; padding: 0; }
       .toolbar, .date-nav, #status, .task-entry, .delete-task, .footer, .sr-only, .calendar-heading button, .gym-tabs { display: none !important; }
+      .sync-panel { display: none !important; }
+      #shared-fields:disabled { opacity: 1; }
       h1 { font-size: 22pt; }
       .date-panel { grid-template-columns: minmax(0, 1fr) 210px; gap: 18px; margin: 12px 0; padding: 8px 0; break-inside: avoid; }
       .day-title { font-size: 20pt; margin: 0 0 4px; }
@@ -256,6 +266,16 @@
         <input id="import-file" type="file" accept=".json,application/json" hidden>
       </div>
     </header>
+    <section class="sync-panel" aria-label="Shared planner connection">
+      <p id="cloud-status" role="status" aria-live="polite">Local mode: shared database is not configured.</p>
+      <p id="cloud-warning">Configure Supabase to share edits across devices. In shared mode, everyone can read, change, or remove content. Never add private information.</p>
+      <div class="sync-actions">
+        <button id="cloud-publish" type="button" hidden>Publish this browser's planner</button>
+        <button id="cloud-load" type="button" hidden>Load latest shared planner</button>
+        <button id="cloud-retry" type="button" hidden>Retry unsaved changes</button>
+        <button id="cloud-local-export" type="button" hidden>Export previous local planner</button>
+      </div>
+    </section>
     <section class="date-panel" aria-label="Choose your day">
       <div>
         <div class="eyebrow">Make this day yours</div>
@@ -283,6 +303,7 @@
         <p class="calendar-legend">Filled = selected · Outline = today · Dot = daily content</p>
       </section>
     </section>
+    <fieldset id="shared-fields">
     <main class="layout">
       <section class="card schedule-card" aria-labelledby="schedule-title">
         <div class="section-heading">
@@ -376,11 +397,16 @@
       </div>
       <p class="gym-safety">Warm up with 5–10 minutes of easy movement and a light practice set. Pick one group, not all six in one session. If new, start with one set per exercise and build toward the listed sets. Use a weight that leaves 2–3 good reps in reserve. Rest between sets; for holds, the listed time replaces reps. Stop if you feel pain, and ask a qualified trainer for help with unfamiliar movements.</p>
     </section>
-    <footer class="footer">Only on this browser. No account. No cloud. Export a backup to keep your year safe.</footer>
+    </fieldset>
+    <footer class="footer">No sign-in. Shared mode is public. Keep JSON backups; anyone can change shared content.</footer>
   </div>
   <script>
     "use strict";
     const STORAGE_KEY = "a-little-room-2027-v1";
+    // Set only the project URL and a browser-safe publishable (or legacy anon) key.
+    const CLOUD_CONFIG = { url: "", key: "" };
+    const DRAFT_KEY = "a-little-room-2027-cloud-draft";
+    const LOCAL_COPY_KEY = "a-little-room-2027-before-cloud";
     const FIRST = "2027-01-01";
     const LAST = "2027-12-31";
     const MAX_TASKS = 200;
@@ -635,6 +661,36 @@
       return clean;
     }
 
+    function validateCloudConfig(config) {
+      const url = new URL(config.url);
+      if (url.protocol !== "https:" || !/^[a-z0-9-]+\.supabase\.co$/i.test(url.hostname) ||
+          url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+        throw new Error("Use the HTTPS Supabase project URL, not a database URL or another host.");
+      }
+      const key = config.key.trim();
+      if (!/^sb_publishable_[A-Za-z0-9_-]+$/.test(key)) {
+        const parts = key.split(".");
+        if (parts.length !== 3 || JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/"))).role !== "anon") {
+          throw new Error("Use a publishable or legacy anon key. Secret and service-role keys are forbidden.");
+        }
+      }
+      return { url: url.origin, key };
+    }
+
+    function sharedContent(value) {
+      const days = {};
+      for (const [date, day] of Object.entries(value.days)) {
+        if (day.priorities.some(text => text.trim()) || day.schedule.some(text => text.trim()) ||
+            day.tasks.length || day.notes.trim() || day.gymGroup !== "Chest") days[date] = day;
+      }
+      return { version: 1, days, habits: value.habits, habitLog: value.habitLog };
+    }
+
+    function stableJSON(value) {
+      return JSON.stringify(value, (_, item) => isRecord(item)
+        ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+    }
+
     let state = defaultState();
     let recoveryRaw = null;
     let storageBlocked = false;
@@ -652,27 +708,274 @@
     }
     let calendarMonth = state.selectedDate.slice(0, 7);
     let monthBeforePrint = null;
+    const sync = {
+      enabled: Boolean(CLOUD_CONFIG.url || CLOUD_CONFIG.key), phase: "local",
+      revision: 0, base: "", dirty: false, pending: false,
+      timer: null, pollTimer: null, config: null, localCopy: null
+    };
 
     function notify(message, error = false) {
       $("status").textContent = message;
       $("status").classList.toggle("error", error);
     }
 
-    function save(message = "Saved on this browser.") {
-      renderCalendar();
+    function cacheState() {
       if (storageBlocked) {
         notify("Not saved: existing unreadable data is protected. Export recovery, then import a valid backup.", true);
         return false;
       }
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        notify(message);
         return true;
       } catch (error) {
         console.error("Planner could not save browser storage.", error);
         notify("Not saved: browser storage is unavailable or full. Export a backup before closing.", true);
         return false;
       }
+    }
+
+    function save(message = "Saved on this browser.") {
+      renderCalendar();
+      const cached = cacheState();
+      if (!sync.enabled) {
+        if (cached) notify(message);
+        return cached;
+      }
+      const content = stableJSON(sharedContent(state));
+      if (content === sync.base) {
+        if (cached) notify("Device preferences saved. Shared content is unchanged.");
+        return cached;
+      }
+      sync.dirty = true;
+      preserveDraft();
+      if (["ready", "saving"].includes(sync.phase)) {
+        cloudStatus("Saving to the shared planner…");
+        clearTimeout(sync.timer);
+        sync.timer = setTimeout(() => flushCloud(), 350);
+      } else cloudStatus("Changes are not shared. Export your draft before loading the latest planner.", true);
+      return false;
+    }
+
+    function cloudStatus(message, error = false) {
+      $("cloud-status").textContent = message;
+      $("cloud-status").classList.toggle("error", error);
+      $("shared-fields").disabled = sync.enabled && !["ready", "saving"].includes(sync.phase);
+      $("cloud-publish").hidden = sync.phase !== "empty";
+      $("cloud-load").hidden = !sync.enabled || ["connecting", "saving"].includes(sync.phase);
+      $("cloud-retry").hidden = !sync.dirty || !["offline", "ready", "saving"].includes(sync.phase);
+      $("cloud-local-export").hidden = sync.localCopy === null;
+      ["import", "habit-import"].forEach(id => {
+        $(id).disabled = sync.enabled && !["ready", "saving"].includes(sync.phase);
+      });
+    }
+
+    function preserveDraft() {
+      try {
+        localStorage.setItem(DRAFT_KEY, JSON.stringify({
+          url: sync.config?.url || CLOUD_CONFIG.url, revision: sync.revision, state
+        }));
+      } catch (error) {
+        console.error("Could not preserve the unsaved shared draft.", error);
+        notify("Draft storage failed. Export JSON before closing or loading another version.", true);
+      }
+    }
+
+    function clearDraft() {
+      try { localStorage.removeItem(DRAFT_KEY); }
+      catch (error) {
+        console.error("Could not clear the saved draft.", error);
+        notify("Shared data saved, but draft cleanup failed. A future visit may ask you to recover it.", true);
+      }
+    }
+
+    async function cloudRequest(method, body = {}) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      const headers = { apikey: sync.config.key, "Content-Type": "application/json" };
+      if (!sync.config.key.startsWith("sb_publishable_")) headers.Authorization = `Bearer ${sync.config.key}`;
+      try {
+        const response = await fetch(`${sync.config.url}/rest/v1/rpc/${method}`, {
+          method: "POST", headers, body: JSON.stringify(body), signal: controller.signal, cache: "no-store"
+        });
+        if (!response.ok) throw new Error(`Database request failed (HTTP ${response.status}). Check project configuration and setup SQL.`);
+        return await response.json();
+      } finally { clearTimeout(timeout); }
+    }
+
+    function checkedRow(row) {
+      if (!isRecord(row) || !Number.isSafeInteger(row.revision) || row.revision < 0 ||
+          !(row.payload === null || isRecord(row.payload)) || (row.payload === null && row.revision !== 0)) {
+        throw new Error("The shared database returned an invalid planner revision.");
+      }
+      if (row.payload !== null) {
+        if (row.payload.version !== 1 || !isRecord(row.payload.days) ||
+            !Array.isArray(row.payload.habits) || !isRecord(row.payload.habitLog)) {
+          throw new Error("The shared database returned invalid planner content.");
+        }
+        row.payload = sharedContent(validateBackup({ ...row.payload,
+          selectedDate: state.selectedDate, theme: state.theme, habitView: state.habitView }));
+      }
+      return row;
+    }
+
+    function applyShared(row) {
+      state = validateBackup({ ...row.payload,
+        selectedDate: state.selectedDate, theme: state.theme, habitView: state.habitView });
+      sync.revision = row.revision;
+      sync.base = stableJSON(sharedContent(state));
+      sync.dirty = false;
+      sync.phase = "ready";
+      clearDraft();
+      render();
+      const cached = cacheState();
+      cloudStatus(cached ? `Shared planner connected · revision ${sync.revision}. Updates appear automatically.`
+        : "Shared planner connected, but offline caching is unavailable.", !cached);
+    }
+
+    function cloudFailure(error) {
+      console.error("Shared planner request failed.", error);
+      sync.phase = "offline";
+      cloudStatus(`Offline/read-only. Changes are not shared. ${error.message} Export any unsaved draft.`, true);
+    }
+
+    function scheduleCloudPoll() {
+      clearTimeout(sync.pollTimer);
+      sync.pollTimer = setTimeout(async () => {
+        await pollCloud();
+        scheduleCloudPoll();
+      }, 5000);
+    }
+
+    async function startCloud() {
+      if (!CLOUD_CONFIG.url && !CLOUD_CONFIG.key) return;
+      sync.enabled = true;
+      sync.phase = "connecting";
+      cloudStatus("Connecting to the public shared planner…");
+      try {
+        sync.config = validateCloudConfig(CLOUD_CONFIG);
+        let draft = null;
+        let recoveryIssue = false;
+        try {
+          sync.localCopy = localStorage.getItem(LOCAL_COPY_KEY) || JSON.stringify(state);
+          localStorage.setItem(LOCAL_COPY_KEY, sync.localCopy);
+          const raw = localStorage.getItem(DRAFT_KEY);
+          if (raw) {
+            const candidate = JSON.parse(raw);
+            if (candidate.url === sync.config.url && Number.isSafeInteger(candidate.revision) && candidate.revision >= 0) {
+              candidate.state = validateBackup(candidate.state);
+              draft = candidate;
+            }
+          }
+        } catch (error) {
+          recoveryIssue = true;
+          console.error("Could not read cloud recovery storage.", error);
+          notify("Recovery storage is unavailable or invalid. Export local data before leaving.", true);
+        }
+        const row = checkedRow(await cloudRequest("planner_read"));
+        if (recoveryIssue) {
+          sync.phase = "conflict";
+          sync.dirty = true;
+          cloudStatus("Local recovery data could not be read. It was not overwritten. Export local data before choosing Load latest.", true);
+        } else if (draft) {
+          state = draft.state;
+          sync.revision = draft.revision;
+          sync.dirty = true;
+          sync.phase = row.revision === draft.revision ? "offline" : "conflict";
+          render();
+          cloudStatus("Unsaved local draft recovered. Export it, then retry or load the latest shared planner.", true);
+        } else if (row.payload === null) {
+          sync.phase = "empty";
+          sync.revision = 0;
+          cloudStatus("Shared database is empty. Publish this browser's planner only if its content can be public.");
+        } else applyShared(row);
+      } catch (error) { cloudFailure(error); }
+      finally { if (sync.config) scheduleCloudPoll(); }
+    }
+
+    async function flushCloud() {
+      clearTimeout(sync.timer);
+      if (!sync.enabled || !sync.config || !sync.dirty || sync.pending ||
+          ["conflict", "connecting", "empty"].includes(sync.phase)) return;
+      sync.pending = true;
+      sync.phase = "saving";
+      const content = JSON.parse(JSON.stringify(sharedContent(state)));
+      const revision = sync.revision;
+      cloudStatus("Saving to the shared planner…");
+      try {
+        const result = await cloudRequest("planner_write", { expected_revision: revision, new_payload: content });
+        if (!isRecord(result) || typeof result.ok !== "boolean" || !Number.isSafeInteger(result.revision)) {
+          throw new Error("The database returned an invalid save acknowledgement.");
+        }
+        if (!result.ok) {
+          sync.phase = "conflict";
+          cloudStatus("Save conflict: another visitor changed the planner. Your draft is kept. Export it before loading the latest.", true);
+          return;
+        }
+        if (result.revision !== revision + 1) throw new Error("The database acknowledged an unexpected revision.");
+        sync.revision = result.revision;
+        sync.base = stableJSON(content);
+        sync.dirty = stableJSON(sharedContent(state)) !== sync.base;
+        sync.phase = "ready";
+        if (sync.dirty) preserveDraft();
+        else clearDraft();
+        const cached = cacheState();
+        cloudStatus(cached ? `Shared save complete · revision ${sync.revision}. Other devices update automatically.`
+          : "Shared save complete, but offline caching failed. Export a backup.", !cached);
+      } catch (error) { cloudFailure(error); }
+      finally {
+        sync.pending = false;
+        if (sync.dirty && sync.phase === "ready") sync.timer = setTimeout(() => flushCloud(), 350);
+      }
+    }
+
+    async function publishLocal() {
+      if (sync.phase !== "empty" || !window.confirm("Publish ALL this browser's planner content for anyone to read, edit, and delete? Do not publish private information.")) return;
+      sync.dirty = true;
+      sync.phase = "ready";
+      preserveDraft();
+      await flushCloud();
+    }
+
+    function unfinishedInput() {
+      const active = document.activeElement;
+      const tag = active?.tagName?.toUpperCase();
+      return tag === "TEXTAREA" || (tag === "INPUT" && !["checkbox", "file"].includes(active.type));
+    }
+
+    async function pollCloud() {
+      if (!sync.config || sync.pending || document.hidden || sync.phase === "connecting") return;
+      try {
+        const row = checkedRow(await cloudRequest("planner_read"));
+        if (sync.dirty) {
+          if (row.revision !== sync.revision) {
+            sync.phase = "conflict";
+            cloudStatus("Save conflict: shared content changed. Your unsaved draft is preserved; export before loading latest.", true);
+          }
+          return;
+        }
+        if (unfinishedInput()) {
+          if (row.revision !== sync.revision) cloudStatus("Shared updates are waiting. Leave the text field to load them safely.");
+          return;
+        }
+        if (row.payload !== null && (row.revision !== sync.revision || sync.phase === "offline")) applyShared(row);
+        else if (row.payload === null) {
+          sync.phase = "empty";
+          cloudStatus("Shared database is empty. Publish only content that can be public.");
+        }
+      } catch (error) { cloudFailure(error); }
+    }
+
+    async function loadLatest() {
+      if (sync.pending || !sync.config) return;
+      if (sync.dirty && !window.confirm("Discard this unsaved draft and load the latest shared planner? Export JSON first to keep your draft.")) return;
+      try {
+        const row = checkedRow(await cloudRequest("planner_read"));
+        if (row.payload === null) {
+          cloudStatus("The database is empty. Your local draft has not been discarded.", true);
+          return;
+        }
+        applyShared(row);
+      } catch (error) { cloudFailure(error); }
     }
 
     function currentDay() {
@@ -1254,6 +1557,7 @@
       $("notes-print").textContent = day.notes;
       $("new-task").value = "";
       renderTheme();
+      $("shared-fields").disabled = sync.enabled && !["ready", "saving"].includes(sync.phase);
     }
 
     function makeId() {
@@ -1269,7 +1573,7 @@
       }
       if (date === state.selectedDate) return;
       let carried = 0;
-      if (date === nextDate(state.selectedDate, 1)) {
+      if (date === nextDate(state.selectedDate, 1) && (!sync.enabled || ["ready", "saving"].includes(sync.phase))) {
         const source = currentDay();
         const target = state.days[date] || emptyDay();
         const origins = new Set(target.tasks.map(task => task.originId));
@@ -1299,6 +1603,10 @@
       renderTheme();
       save();
     });
+    $("cloud-publish").addEventListener("click", publishLocal);
+    $("cloud-load").addEventListener("click", loadLatest);
+    $("cloud-retry").addEventListener("click", () => flushCloud());
+    $("cloud-local-export").addEventListener("click", () => downloadBackup(sync.localCopy, "planner-2027-before-cloud.json"));
     $("notes").addEventListener("input", event => {
       currentDay().notes = event.target.value;
       $("notes-print").textContent = event.target.value;
@@ -1364,17 +1672,20 @@
       }
     });
     function exportBackup() {
-      const recovery = storageBlocked && recoveryRaw !== null;
+      const recovery = !sync.dirty && storageBlocked && recoveryRaw !== null;
       const content = recovery ? recoveryRaw : JSON.stringify(state, null, 2);
+      downloadBackup(content, recovery ? "planner-2027-recovery.json" : `planner-2027-${state.selectedDate}.json`);
+      notify(recovery ? "Recovery download requested. Import a valid backup to restore saving." : "Backup download requested. Keep the JSON file somewhere safe.", recovery);
+    }
+    function downloadBackup(content, filename) {
       const url = URL.createObjectURL(new Blob([content], { type: "application/json" }));
       const link = document.createElement("a");
       link.href = url;
-      link.download = recovery ? "planner-2027-recovery.json" : `planner-2027-${state.selectedDate}.json`;
+      link.download = filename;
       document.body.append(link);
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      notify(recovery ? "Recovery download requested. Import a valid backup to restore saving." : "Backup download requested. Keep the JSON file somewhere safe.", recovery);
     }
     ["export", "habit-export"].forEach(id => $(id).addEventListener("click", exportBackup));
     ["import", "habit-import"].forEach(id => $(id).addEventListener("click", () => $("import-file").click()));
@@ -1382,6 +1693,10 @@
       const file = event.target.files[0];
       event.target.value = "";
       if (!file) return;
+      if (sync.enabled && !["ready", "saving"].includes(sync.phase)) {
+        notify("Import is locked until shared editing is available.", true);
+        return;
+      }
       let imported;
       try {
         imported = validateBackup(JSON.parse(await file.text()));
@@ -1391,7 +1706,9 @@
           : `Import rejected: ${error.message} Your planner is unchanged.`, true);
         return;
       }
-      if (!window.confirm("Replace ALL planner days and settings with this backup? Export your current planner first if you need to keep it.")) {
+      if (!window.confirm(sync.enabled
+        ? "Replace the PUBLIC shared planner with this backup? Everyone will see its content. Export first; do not import private information."
+        : "Replace ALL planner days and settings with this backup? Export your current planner first if you need to keep it.")) {
         notify("Import cancelled. Your planner is unchanged.");
         return;
       }
@@ -1405,6 +1722,7 @@
     render();
     scheduleHabitRefresh();
     if (startupError) notify(startupError, true);
+    if (sync.enabled) startCloud();
   </script>
 </body>
 </html>
